@@ -45,7 +45,7 @@ public:
 
 private:
     void ThreadFunc();
-    const int flushInterval_;
+    const int flushInterval_=3;
     LogFile logFile_;
     Thread thread_;
     std::atomic<bool>running_;

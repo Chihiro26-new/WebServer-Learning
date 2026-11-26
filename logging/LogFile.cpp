@@ -1,6 +1,9 @@
 #include "LogFile.h"
+#include <fcntl.h>
 #include <filesystem>
-#include <iostream>
+#include <unistd.h>
+#include <fstream>
+#include <sys/stat.h>
 LogFile::LogFile()
     :LogFile(LogFileOptions{})
 {
@@ -10,28 +13,87 @@ LogFile::LogFile(const LogFileOptions&options)
     :options_(options)
 {
     if (options_.maxFiles == 0)
-        throw std::invalid_argument("maxFiles must be greater than 0");
-    creatDirctory();
-    if (!loadState())
-        currentFileIndex_ = options_.maxFiles - 1;
+        throw std::invalid_argument(
+            "maxFiles must be greater than 0"
+        );
+    if (options_.rollSize == 0)
+        throw std::invalid_argument(
+            "rollSize must be greater than 0"
+        );
 
-    currentFileIndex_ =
-        (currentFileIndex_ + 1) % options_.maxFiles;
-
-    if(!openFile())
-    {
-        throw std::runtime_error("Open log file failed");
-    }
-     if (!saveState())
-        throw std::runtime_error("Save log state failed");
+    initialize();
 }
-std::string LogFile::getLogFilename()const
+
+bool LogFile::writeAll(int fd, const char* data, size_t len)
+{
+    size_t offset = 0;
+
+    while (offset < len)
+    {
+        ssize_t n = write(fd, data + offset, len - offset);
+
+        if (n > 0)
+        {
+            offset += static_cast<size_t>(n);
+        }
+        else if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+
+            return false;
+        }
+        else
+        {
+            // len > offset，但 write 返回 0
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool LogFile::syncFile(int fd)
+{
+    while (true)
+    {
+        if (::fsync(fd) == 0)
+            return true;
+
+        if (errno == EINTR)
+            continue;
+        return false;
+    }
+}
+
+
+
+void LogFile::initialize()
+{
+    createDirectory();
+    // 加载上次的写入索引，失败则从最后一个开始，后面 +1 会落到 0
+    if(!loadState())
+        currentFileIndex_=options_.maxFiles-1;
+    // 启动时总是切换到下一个文件，避免覆盖正在写的文件
+    currentFileIndex_=
+        (currentFileIndex_+1)%options_.maxFiles;
+    if (!openFile())
+    {
+        throw std::runtime_error("Open log file failed: " 
+            + getLogFilename(currentFileIndex_));
+    }
+
+    // 状态保存失败不视为初始化失败（文件已经成功打开）
+    // 后续滚动时会再次尝试保存
+    saveState();
+}
+std::string LogFile::getLogFilename(size_t index)const
 {
     return options_.directory+"/"
-    +options_.basename+std::to_string(currentFileIndex_)
+    +options_.basename+std::to_string(index)
     +".log";
 }
-void LogFile::creatDirctory()
+void LogFile::createDirectory()
 {
     std::error_code ec;
     std::filesystem::create_directories(options_.directory,ec);
@@ -43,87 +105,166 @@ void LogFile::creatDirctory()
         );
     }
 }
+std::string LogFile::currentFilename()const
+{
+    return getLogFilename(currentFileIndex_);
+}
 bool LogFile::openFile()
 {
-    std::string filename=getLogFilename();
-    file_.open(filename,std::ios::out|std::ios::app);
-    if(!file_.is_open())
-        return false;
+    std::string filename=getLogFilename(currentFileIndex_);
+    fd_=open(filename.c_str(),
+        O_WRONLY|O_CREAT|O_APPEND,
+        0644);
+    if(fd_<0)   return false;
+    struct stat st{};
 
-    std::error_code ec;
-    writtenBytes_=std::filesystem::file_size(filename,ec);
-    if(ec)
+    if (fstat(fd_, &st) < 0)
     {
-        throw std::runtime_error(
-            "Get log file size failed: " + ec.message()
-            );
+        closeFile();
+        return false;
     }
+
+    if (!S_ISREG(st.st_mode) || st.st_size < 0)
+    {
+        closeFile();
+        return false;
+    }
+    writtenBytes_ = static_cast<size_t>(st.st_size);
+
     return true;
+}
+bool LogFile::closeFile()
+{
+    if (fd_ < 0)
+        return true;
+
+    int oldFd = fd_;
+    fd_ = -1;
+    return close(oldFd) == 0;
 }
 LogFile::~LogFile()
 {
-    flush();
-}
-bool LogFile::append(const char*logline,size_t len)
-{
-   std::cout << "进入 append\n";
-    if (failCount_ > 0) {
-        --failCount_;
-        std::cout << "故障注入失败，剩余次数: "
-              << failCount_ << '\n';
-        return false;
-    }
-    std::cout << "开始真实写入\n";
-    if(!file_.is_open()||!file_)
-        return false;
-    if( writtenBytes_>0&&
-        writtenBytes_<=options_.rollSize&&
-        len>options_.rollSize-writtenBytes_)
+    if (fd_ >= 0)
     {
-        if(!rollFile())
-            return false;
+        syncFile(fd_);
+        closeFile();
     }
-    file_.write(logline,static_cast<std::streamsize>(len));
-    std::cout << "真实写入结束\n";
-    if(!file_.good())
-        return false;
-    writtenBytes_+=len;
-    return true;
+}
+LogFile::WriteResult LogFile::append(
+    const char* logline,
+    size_t len,
+    size_t& offset)
+{
+    if (failCount_ > 0)
+    {
+        --failCount_;
+        return WriteResult::CircuitBroken;
+    }
+
+    if (fd_ < 0)
+        return WriteResult::Failed;
+
+    if (offset > len)
+        return WriteResult::Failed;
+
+    bool rolled = false;
+
+    // 只有尚未开始写入时，才允许滚动文件
+    if (offset == 0)
+    {
+        if (writtenBytes_ >= options_.rollSize ||
+            len > options_.rollSize - writtenBytes_)
+        {
+            if (!rollFile())
+                return WriteResult::Failed;
+
+            rolled = true;
+        }
+    }
+
+    while (offset < len)
+    {
+        ssize_t n = ::write(
+            fd_,
+            logline + offset,
+            len - offset
+        );
+
+        if (n > 0)
+        {
+            offset += static_cast<size_t>(n);
+            writtenBytes_ += static_cast<size_t>(n);
+        }
+        else if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        else if (n < 0 && (errno == ENOSPC || errno == EDQUOT))
+        {
+            return WriteResult::DiskFull;
+        }
+        else
+        {
+            return WriteResult::Failed;
+        }
+    }
+
+    return rolled ? WriteResult::Rolled : WriteResult::Ok;
 }
 bool LogFile::flush()
 {
-    if(!file_.is_open())
+    if (fd_ < 0)
         return false;
-    file_.flush();
-    return file_.good();
+
+    return syncFile(fd_);
 }
 bool LogFile::rollFile()
 {
-    if(file_.is_open())
+    // 1. 同步旧文件
+    if (fd_ >= 0 && !syncFile(fd_))
+        return false;
+
+    // 2. 计算下一个文件索引
+    const size_t newIndex =
+        (currentFileIndex_ + 1) % options_.maxFiles;
+
+    const auto newFilename = getLogFilename(newIndex);
+
+    // 3. 打开新文件
+    int newFd = ::open(
+        newFilename.c_str(),
+        O_WRONLY | O_CREAT | O_TRUNC | O_APPEND,
+        0644
+    );
+
+    if (newFd < 0)
+        return false;
+
+    // 4. 保存旧文件描述符
+    int oldFd = fd_;
+
+    // 5. 切换到新文件
+    fd_ = newFd;
+    currentFileIndex_ = newIndex;
+    writtenBytes_ = 0;
+
+    // 6. 关闭旧文件
+    if (oldFd >= 0)
     {
-        file_.flush();
-        if(!file_.good())
-            return false;
-        file_.close();
+        ::close(oldFd);
     }
 
-    currentFileIndex_ = (currentFileIndex_ + 1) % options_.maxFiles;
+    // 7. 保存状态
+    // 文件已经切换成功，不能因为状态文件保存失败
+    // 就把本次滚动报告为失败，否则调用方可能重复处理。
+    saveState();
 
-    file_.open(getLogFilename(),
-               std::ios::out | std::ios::trunc);
-
-    if (!file_.is_open())
-        return false;
-
-    writtenBytes_ = 0;
-    if (!saveState())
-        return false;
     return true;
 }
 
 bool LogFile::loadState()
 {
-    std::string statePath = options_.directory + "/logger.state";
+    std::string statePath = options_.directory + "/log.state";
 
     std::ifstream in(statePath);
 
@@ -143,11 +284,22 @@ bool LogFile::loadState()
 }
 bool LogFile::saveState()
 {
-    std::string statePath = options_.directory + "/logger.state";
-    std::ofstream out(statePath, std::ios::out | std::ios::trunc);
+    const auto tempPath = options_.directory + "/log.state.tmp";
+    const auto statePath = options_.directory + "/log.state";
+    {
+        std::ofstream out(tempPath, std::ios::out | std::ios::trunc);
 
-    if (!out.is_open())
+        if (!out.is_open())
+            return false;
+        out << currentFileIndex_;
+        out.flush();
+
+        if (!out.good())
+            return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tempPath,statePath,ec);
+    if(ec)
         return false;
-    out << currentFileIndex_;
-    return out.good();
+    return true;
 }

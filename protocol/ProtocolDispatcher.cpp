@@ -1,7 +1,7 @@
 #include"ProtocolDispatcher.h"
 #include <string.h>
 #include "Buffer.h"
-#include <iostream>
+//#include <iostream>
 ProtocolDispatcher::~ProtocolDispatcher()
 {
 
@@ -9,10 +9,9 @@ ProtocolDispatcher::~ProtocolDispatcher()
 std::shared_ptr<ProtocolHandler>MultiProtocolDispatcher::
 dispatch(const Buffer& buffer) 
 {
-    // std::cout<<"dispatch called"<<std::endl;
     if(isHttp(buffer))
     {
-        // std::cout<<"HTTP detected"<<std::endl;
+       
         return httpHandler_;
     }
     if(isRedis(buffer))

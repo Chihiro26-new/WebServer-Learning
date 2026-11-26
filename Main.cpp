@@ -86,13 +86,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    // LOG_INFO << "Server config:"<<'\n';
-    // LOG_INFO << "port = " << port<<'\n';
-    // LOG_INFO << "workerNum = " << workerNum<<'\n';
-    // for (int i = 0; i < 100; ++i)
-    // {
-    //     LOG_INFO << "test " << i << '\n';
-    // }
     auto staticHandler=
         std::make_shared<StaticFileHandler>(
             "./www"

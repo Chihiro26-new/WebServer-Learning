@@ -1,8 +1,30 @@
 #include "LogStream.h"
+#include <stdexcept>
 template<int SIZE>
 FixedBuffer<SIZE>::FixedBuffer()
-    : writeIndex_(0)
+    : writeIndex_(0),writeOffset_(0)
 {
+}
+
+template<int SIZE>
+size_t FixedBuffer<SIZE>::writeOffset() const
+{
+    return writeOffset_;
+}
+
+template<int SIZE>
+void FixedBuffer<SIZE>::advanceWriteOffset(size_t len)
+{
+    if (len > writeIndex_ - writeOffset_)
+        throw std::out_of_range("Write offset exceeds buffer length");
+
+    writeOffset_ += len;
+}
+
+template<int SIZE>
+bool FixedBuffer<SIZE>::isFullyWritten() const
+{
+    return writeOffset_ == writeIndex_;
 }
 const char digits[] = "9876543210123456789";//正数负数
 const char* zero = digits + 9;//0位置
@@ -57,12 +79,13 @@ const char*FixedBuffer<SIZE>::data()const
 }
 
 template<int SIZE>
-void FixedBuffer<SIZE>::append(const char *data,size_t len)
+bool FixedBuffer<SIZE>::append(const char *data,size_t len)
 {
     if(len>available())
-        return;
+        return false;
     memcpy(data_+writeIndex_,data,len);
     writeIndex_+=len;
+    return true;
 }
 
 template<int SIZE>
@@ -81,6 +104,7 @@ template<int SIZE>
 void FixedBuffer<SIZE>::reset()
 {
     writeIndex_=0;
+    writeOffset_=0;
 }
 template<int SIZE>
 char *FixedBuffer<SIZE>::current()

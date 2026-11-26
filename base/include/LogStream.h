@@ -8,16 +8,26 @@ class FixedBuffer
 {
 public:
     FixedBuffer();
-    void append(const char *data,size_t len);
+    bool append(const char *data,size_t len);
     const char *data()const;
     size_t length()const;
     size_t available()const;
     void reset();
     char *current();
     void add(size_t len);
+
+    // 写入进度管理
+    size_t writeOffset() const;
+    void advanceWriteOffset(size_t len);
+    bool isFullyWritten() const;
+    size_t& writeOffset()
+    {
+        return writeOffset_;
+    }
 private:
     char data_[SIZE];
-    size_t writeIndex_;
+    size_t writeIndex_;  // 生产者已经写入缓冲区的长度
+    size_t writeOffset_; // 消费者已经成功写入文件的长度
 };
 
 class LogStream:noncopyable

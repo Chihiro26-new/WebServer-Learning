@@ -1,7 +1,6 @@
 #include "AsyncLogger.h"
 #include "LogFile.h"
 #include <deque>
-#include <iostream>
 AsyncLogger::AsyncLogger(const LogFile::LogFileOptions& options,const int flushInterval)
     :logFile_(options),
     flushInterval_(flushInterval),
@@ -53,81 +52,174 @@ void AsyncLogger::append(const char *logline,size_t len)
 }
 void AsyncLogger::ThreadFunc()
 {
-    LogFile &output=logFile_;
-    BufferPtr newBuffer1=std::make_unique<Buffer>();
-    BufferPtr newBuffer2=std::make_unique<Buffer>();
-    std::vector<BufferPtr>buffersToWrite;
-    std::deque<BufferPtr>pendingBuffers;
+    LogFile& output = logFile_;
+
+    BufferPtr newBuffer1 = std::make_unique<Buffer>();
+    BufferPtr newBuffer2 = std::make_unique<Buffer>();
+
+    std::vector<BufferPtr> buffersToWrite;
+    std::deque<BufferPtr> pendingBuffers;
     buffersToWrite.reserve(16);
-    while(true)
+
+    // 可配置参数
+    constexpr int  kMaxShutdownRetries = 10;
+    constexpr auto kRetryInterval      = std::chrono::milliseconds(100);
+    constexpr auto kForceSyncInterval  = std::chrono::seconds(3);  // 强制 fsync 间隔
+
+    int  shutdownRetries = 0;
+    size_t droppedBytes  = 0;
+    bool dirty           = false;
+
+    auto lastFlushTime = std::chrono::steady_clock::now();
+
+    // 缓冲区回收
+    auto recycleBuffer = [&](BufferPtr buf)
     {
-        // std::cout << "A: 开始循环\n";
+        if (!buf) return;
+        buf->reset();               // 必须清零 writeOffset
+
+        if (!newBuffer1)
+            newBuffer1 = std::move(buf);
+        else if (!newBuffer2)
+            newBuffer2 = std::move(buf);
+        // 否则自动释放
+    };
+
+    while (true)
+    {
+        bool stopping = false;
+
+        // ==================== 1. 收集阶段 ====================
         {
             LockGuard lock(mutex_);
-            if(running_&&buffers_.empty())
+
+            if (running_ && buffers_.empty())
             {
-                // std::cout << "B: 准备等待\n";
-                cond_.waitFor(
-                    std::chrono::seconds(flushInterval_)
-                );
-                // std::cout << "C: 等待结束\n";
+                cond_.waitFor(std::chrono::seconds(flushInterval_));
             }
-            if(currentBuffer_->length()>0)
+
+            if (currentBuffer_ && currentBuffer_->length() > 0)
+            {
                 buffers_.push_back(std::move(currentBuffer_));
-            if(newBuffer1)
-                currentBuffer_=std::move(newBuffer1);
+            }
+
+            // 准备新的 currentBuffer
+            if (newBuffer1)
+                currentBuffer_ = std::move(newBuffer1);
             else
-                currentBuffer_=std::make_unique<Buffer>();
+                currentBuffer_ = std::make_unique<Buffer>();
+
             buffersToWrite.swap(buffers_);
 
-            // std::cout<<"本轮搜集到:"<<buffersToWrite.size()<<"个buffer\n";
-            for (const auto& buffer : buffersToWrite) {
-            // std::cout << "Buffer length: "
-            //         << buffer->length() << '\n';
-}
-            if(!nextBuffer_&&newBuffer2)
-                nextBuffer_=std::move(newBuffer2);
-            if(!running_&&
-                buffersToWrite.empty()&&
-                pendingBuffers.empty())
-                break;
+            if (!nextBuffer_ && newBuffer2)
+                nextBuffer_ = std::move(newBuffer2);
+
+            stopping = !running_;
         }
-        for(auto&buffer:buffersToWrite)
-            pendingBuffers.push_back(std::move(buffer));
-        buffersToWrite.clear();
-        // std::cout << "D: 处理日志\n";
-        while(!pendingBuffers.empty())
+
+        // ==================== 2. 放入待写队列 ====================
+        for (auto& buf : buffersToWrite)
         {
-            auto&buffer=pendingBuffers.front();
-            std::cout << "[Write] pending size: "
-            << pendingBuffers.size()
-            << ", length: " << buffer->length() << '\n';
-            if (!output.append(buffer->data(), buffer->length()))
+            pendingBuffers.push_back(std::move(buf));
+        }
+        buffersToWrite.clear();
+
+        // 停止且没有剩余数据 → 退出
+        if (stopping && pendingBuffers.empty())
+            break;
+
+        // ==================== 3. 写入阶段 ====================
+        bool writeFailed = false;
+
+        while (!pendingBuffers.empty())
+        {
+            auto& buffer = pendingBuffers.front();
+            const size_t oldOffset = buffer->writeOffset();
+
+            auto result = output.append(
+                buffer->data(),
+                buffer->length(),
+                buffer->writeOffset()
+            );
+
+            // 只要有数据被内核接受，就标记 dirty
+            if (buffer->writeOffset() > oldOffset)
+                dirty = true;
+
+            if (result == LogFile::WriteResult::Ok ||
+                result == LogFile::WriteResult::Rolled)
             {
-                std::cout << "[Write] 失败，保留在队首\n";
-                break;
+                // 按 LogFile 实现，此时应已全部写完
+                // 防御性检查（可选）
+                if (!buffer->isFullyWritten())
+                {
+                    writeFailed = true;
+                    break;
+                }
+
+                BufferPtr completed = std::move(pendingBuffers.front());
+                pendingBuffers.pop_front();
+                recycleBuffer(std::move(completed));
+
+                shutdownRetries = 0;
             }
-
-        
-            BufferPtr completed = std::move(pendingBuffers.front());
-            pendingBuffers.pop_front();
-
-            std::cout << "[Write] 成功，剩余: "
-                        << pendingBuffers.size() << '\n';
-
-            // 4. 回收成功写入的 Buffer
-            completed->reset();
-
-            if (!newBuffer1)
+            else if (result == LogFile::WriteResult::CircuitBroken)
             {
-                newBuffer1 = std::move(completed);
+                // 熔断：统计并丢弃
+                droppedBytes += buffer->length() - buffer->writeOffset();
+
+                BufferPtr dropped = std::move(pendingBuffers.front());
+                pendingBuffers.pop_front();
+                recycleBuffer(std::move(dropped));
             }
-            else if (!newBuffer2)
+            else  // Failed / DiskFull
             {
-                newBuffer2 = std::move(completed);
+                writeFailed = true;
+                break;  // 保留当前 buffer（带 offset），下一轮继续
             }
         }
+
+        // ==================== 4. 定期强制同步 ====================
+        auto now = std::chrono::steady_clock::now();
+        if (dirty && (now - lastFlushTime >= kForceSyncInterval))
+        {
+            if (output.flush())
+            {
+                dirty = false;
+            }
+            // 无论成功失败都更新时间，避免频繁重试 fsync
+            lastFlushTime = now;
+        }
+
+        // ==================== 5. 失败退避 ====================
+        if (writeFailed)
+        {
+            if (stopping)
+            {
+                ++shutdownRetries;
+                if (shutdownRetries >= kMaxShutdownRetries)
+                {
+                    // 停止阶段重试耗尽，放弃剩余数据
+                    while (!pendingBuffers.empty())
+                    {
+                        auto& buf = pendingBuffers.front();
+                        droppedBytes += buf->length() - buf->writeOffset();
+                        pendingBuffers.pop_front();
+                    }
+                    break;
+                }
+            }
+
+            std::this_thread::sleep_for(kRetryInterval);
+        }
+    }
+
+    // ==================== 6. 退出前最后同步 ====================
+    if (dirty)
+    {
         output.flush();
     }
-    output.flush();
+
+    // TODO: 将 droppedBytes 通过独立通道报告（监控/日志）
+    // if (droppedBytes > 0) { ... }
 }
