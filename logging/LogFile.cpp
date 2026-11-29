@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <fstream>
 #include <sys/stat.h>
+#include <iostream>
 LogFile::LogFile()
     :LogFile(LogFileOptions{})
 {
@@ -57,7 +58,7 @@ bool LogFile::syncFile(int fd)
 {
     while (true)
     {
-        if (::fsync(fd) == 0)
+        if (fsync(fd) == 0)
             return true;
 
         if (errno == EINTR)
@@ -77,6 +78,8 @@ void LogFile::initialize()
     // 启动时总是切换到下一个文件，避免覆盖正在写的文件
     currentFileIndex_=
         (currentFileIndex_+1)%options_.maxFiles;
+    // std::cerr << "initialize new index: "
+    //           << currentFileIndex_ << '\n';
     if (!openFile())
     {
         throw std::runtime_error("Open log file failed: " 
@@ -113,7 +116,7 @@ bool LogFile::openFile()
 {
     std::string filename=getLogFilename(currentFileIndex_);
     fd_=open(filename.c_str(),
-        O_WRONLY|O_CREAT|O_APPEND,
+        O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,
         0644);
     if(fd_<0)   return false;
     struct stat st{};
@@ -135,12 +138,11 @@ bool LogFile::openFile()
 }
 bool LogFile::closeFile()
 {
-    if (fd_ < 0)
+    if(fd_<0)
         return true;
-
-    int oldFd = fd_;
-    fd_ = -1;
-    return close(oldFd) == 0;
+    int oldFd_=fd_;
+    fd_=-1;
+    return close(oldFd_)==0;
 }
 LogFile::~LogFile()
 {
@@ -155,13 +157,15 @@ LogFile::WriteResult LogFile::append(
     size_t len,
     size_t& offset)
 {
+
     if (failCount_ > 0)
     {
         --failCount_;
         return WriteResult::CircuitBroken;
     }
 
-    if (fd_ < 0)
+
+    if (fd_ < 0 && !openFile())
         return WriteResult::Failed;
 
     if (offset > len)
@@ -170,16 +174,13 @@ LogFile::WriteResult LogFile::append(
     bool rolled = false;
 
     // 只有尚未开始写入时，才允许滚动文件
-    if (offset == 0)
+    if (offset == 0 && writtenBytes_ > 0 &&
+        (writtenBytes_ >= options_.rollSize ||
+        len > options_.rollSize - writtenBytes_))
     {
-        if (writtenBytes_ >= options_.rollSize ||
-            len > options_.rollSize - writtenBytes_)
-        {
-            if (!rollFile())
-                return WriteResult::Failed;
-
-            rolled = true;
-        }
+        if (!rollFile())
+            return WriteResult::Failed;
+        rolled = true;
     }
 
     while (offset < len)
@@ -192,6 +193,7 @@ LogFile::WriteResult LogFile::append(
 
         if (n > 0)
         {
+            std::cout<< "write success: " << n << '\n';
             offset += static_cast<size_t>(n);
             writtenBytes_ += static_cast<size_t>(n);
         }
@@ -220,6 +222,8 @@ bool LogFile::flush()
 }
 bool LogFile::rollFile()
 {
+    // std::cerr << "rollFile called, old index: "
+    //       << currentFileIndex_ << '\n';
     // 1. 同步旧文件
     if (fd_ >= 0 && !syncFile(fd_))
         return false;
@@ -231,9 +235,9 @@ bool LogFile::rollFile()
     const auto newFilename = getLogFilename(newIndex);
 
     // 3. 打开新文件
-    int newFd = ::open(
+    int newFd = open(
         newFilename.c_str(),
-        O_WRONLY | O_CREAT | O_TRUNC | O_APPEND,
+        O_WRONLY | O_CREAT | O_TRUNC | O_APPEND|O_CLOEXEC,
         0644
     );
 
@@ -282,24 +286,25 @@ bool LogFile::loadState()
     currentFileIndex_ = index;
     return true;
 }
+
 bool LogFile::saveState()
 {
-    const auto tempPath = options_.directory + "/log.state.tmp";
-    const auto statePath = options_.directory + "/log.state";
-    {
-        std::ofstream out(tempPath, std::ios::out | std::ios::trunc);
+    const auto tmp   = options_.directory + "/log.state.tmp";
+    const auto state = options_.directory + "/log.state";
+    const auto text  = std::to_string(currentFileIndex_) + "\n";
 
-        if (!out.is_open())
-            return false;
-        out << currentFileIndex_;
-        out.flush();
+    int fd = ::open(tmp.c_str(),
+    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 
+    0644);
+    if (fd < 0) return false;
 
-        if (!out.good())
-            return false;
-    }
-    std::error_code ec;
-    std::filesystem::rename(tempPath,statePath,ec);
-    if(ec)
-        return false;
+    bool ok = writeAll(fd, text.data(), text.size()) && ::fsync(fd) == 0;
+    ::close(fd);
+    if (!ok) return false;
+
+    if (::rename(tmp.c_str(), state.c_str()) != 0) return false;
+
+    int dfd = ::open(options_.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
     return true;
-}
+} 

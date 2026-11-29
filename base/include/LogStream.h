@@ -7,6 +7,7 @@ template<int SIZE>
 class FixedBuffer
 {
 public:
+    static constexpr size_t kCapacity = SIZE;
     FixedBuffer();
     bool append(const char *data,size_t len);
     const char *data()const;
@@ -15,15 +16,12 @@ public:
     void reset();
     char *current();
     void add(size_t len);
-
+    
     // 写入进度管理
     size_t writeOffset() const;
     void advanceWriteOffset(size_t len);
     bool isFullyWritten() const;
-    size_t& writeOffset()
-    {
-        return writeOffset_;
-    }
+
 private:
     char data_[SIZE];
     size_t writeIndex_;  // 生产者已经写入缓冲区的长度

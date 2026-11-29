@@ -5,6 +5,7 @@
 #include "WorkerPool.h"
 #include <chrono>
 #include <cstddef>
+//#include <iostream>
 #include <memory>
 #include "RedisHandler.h"
 #include "HttpHandler.h"
@@ -20,20 +21,22 @@ int main(int argc, char *argv[])
     int workerNum = 4;
     // 测试日志配置
     LogFile::LogFileOptions options;
-    options.rollSize = 4*1024 * 1024; // 1 MiB
+    options.rollSize = 1*1024 * 1024; // 4 MiB
     options.maxFiles = 5;
     options.directory = "./test_logs";
     options.basename = "WebServer_";
 
     AsyncLogger logger(options);
-    Logger::setOutput([&logger]
-        (const char *msg,size_t len){
-        logger.append(msg, len);
-    });
-    logger.setLogFileFailCountForTest(2);
+
     logger.start();
+    Logger::setOutput([&logger]
+        (const char *log,size_t len)
+        {logger.append(log,len);}
+    );
+    //logger.setLogFileFailCountForTest(1);
+    
     std::string msg(4*1024 * 1024, 'A'); 
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 3; ++i)
     {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         logger.append(msg.data(), msg.size());
@@ -51,7 +54,7 @@ int main(int argc, char *argv[])
         {
             if (i + 1 >= argc)
             {
-                LOG_ERROR << "Error: -p requires a port\n";
+                LOG_ERROR<< "Error: -p requires a port\n";
                 return 1;
             }
 

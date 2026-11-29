@@ -45,6 +45,8 @@ public:
 
 private:
     void ThreadFunc();
+    static constexpr size_t kMaxQueuedBuffers = 16;
+    std::atomic<size_t>droppedBytes_={0};
     const int flushInterval_=3;
     LogFile logFile_;
     Thread thread_;

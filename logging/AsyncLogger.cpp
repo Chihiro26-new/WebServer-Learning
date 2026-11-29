@@ -1,6 +1,8 @@
 #include "AsyncLogger.h"
 #include "LogFile.h"
+#include <cstddef>
 #include <deque>
+#include <iostream>
 AsyncLogger::AsyncLogger(const LogFile::LogFileOptions& options,const int flushInterval)
     :logFile_(options),
     flushInterval_(flushInterval),
@@ -33,23 +35,33 @@ void AsyncLogger::stop()
     cond_.notify();//唤醒线程
     thread_.join();
 }
-void AsyncLogger::append(const char *logline,size_t len)
+void AsyncLogger::append(const char* logline, size_t len)
 {
+    if (len == 0) return;
     LockGuard lock(mutex_);
-    if(!running_)
+    if (!running_ || len > Buffer::kCapacity)   // 停止后或单条超长，直接丢
+    {
+        droppedBytes_ += len;
         return;
-    if(currentBuffer_->available()>=len)
-        currentBuffer_->append(logline, len);
-    else{
+    }
+
+    if (currentBuffer_->available() < len)
+    {
+        if (buffers_.size() >= kMaxQueuedBuffers)
+        {
+            droppedBytes_ += len;
+            return;
+        }
         buffers_.push_back(std::move(currentBuffer_));
-        if(nextBuffer_)
-            currentBuffer_=std::move(nextBuffer_);
-        else
-            currentBuffer_=std::make_unique<Buffer>();
-        currentBuffer_->append(logline,len);
+        currentBuffer_ = nextBuffer_ ? std::move(nextBuffer_)
+                                     : std::make_unique<Buffer>();
         cond_.notify();
     }
+
+    if (!currentBuffer_->append(logline, len))   // 兜底
+        droppedBytes_ += len;
 }
+
 void AsyncLogger::ThreadFunc()
 {
     LogFile& output = logFile_;
@@ -62,10 +74,10 @@ void AsyncLogger::ThreadFunc()
     buffersToWrite.reserve(16);
 
     // 可配置参数
-    constexpr int  kMaxShutdownRetries = 10;
+    constexpr int  kMaxShutdownRetries = 5;
     constexpr auto kRetryInterval      = std::chrono::milliseconds(100);
     constexpr auto kForceSyncInterval  = std::chrono::seconds(3);  // 强制 fsync 间隔
-
+    constexpr size_t kMaxPendingBuffers  = 16;// 运行期积压上限
     int  shutdownRetries = 0;
     size_t droppedBytes  = 0;
     bool dirty           = false;
@@ -88,39 +100,44 @@ void AsyncLogger::ThreadFunc()
     while (true)
     {
         bool stopping = false;
-
+        if (!newBuffer1) newBuffer1 = std::make_unique<Buffer>();
+        if (!newBuffer2) newBuffer2 = std::make_unique<Buffer>();
         // ==================== 1. 收集阶段 ====================
         {
+            
             LockGuard lock(mutex_);
-
-            if (running_ && buffers_.empty())
+            if (running_ && buffers_.empty() && pendingBuffers.empty())
             {
-                cond_.waitFor(std::chrono::seconds(flushInterval_));
+                const int waitSec =
+                    dirty ? std::min<int>(flushInterval_, 1) : flushInterval_;
+                cond_.waitFor(std::chrono::seconds(waitSec));
             }
 
             if (currentBuffer_ && currentBuffer_->length() > 0)
             {
                 buffers_.push_back(std::move(currentBuffer_));
+                currentBuffer_ = std::move(newBuffer1);
             }
 
-            // 准备新的 currentBuffer
-            if (newBuffer1)
-                currentBuffer_ = std::move(newBuffer1);
-            else
-                currentBuffer_ = std::make_unique<Buffer>();
-
             buffersToWrite.swap(buffers_);
-
-            if (!nextBuffer_ && newBuffer2)
+            if (!nextBuffer_)
                 nextBuffer_ = std::move(newBuffer2);
 
             stopping = !running_;
         }
 
         // ==================== 2. 放入待写队列 ====================
-        for (auto& buf : buffersToWrite)
+        for (auto& buffer : buffersToWrite)
         {
-            pendingBuffers.push_back(std::move(buf));
+            if (pendingBuffers.size() >= kMaxPendingBuffers)
+            {
+                droppedBytes += buffer->length();
+                recycleBuffer(std::move(buffer));
+            }
+            else
+            {
+                pendingBuffers.push_back(std::move(buffer));
+            }
         }
         buffersToWrite.clear();
 
@@ -135,13 +152,28 @@ void AsyncLogger::ThreadFunc()
         {
             auto& buffer = pendingBuffers.front();
             const size_t oldOffset = buffer->writeOffset();
-
+            auto newOffset=oldOffset;
+            // std::cout << "Consumer writing: "
+            //         << buffer->length() << '\n';
             auto result = output.append(
                 buffer->data(),
                 buffer->length(),
-                buffer->writeOffset()
+                newOffset
             );
-
+            // std::cout << "LogFile result: "
+            //         << (static_cast<int>(result) == 0 ? "OK" : "ERROR")
+            //         << ", offset: " << newOffset
+            //         << ", length: " << buffer->length()
+            //         << '\n';
+            if (newOffset < oldOffset || newOffset > buffer->length())
+            {
+                droppedBytes += buffer->length()
+                              - std::min(oldOffset, buffer->length());
+                recycleBuffer(std::move(pendingBuffers.front()));
+                pendingBuffers.pop_front();
+                continue;
+            }
+            buffer->advanceWriteOffset(newOffset-oldOffset);
             // 只要有数据被内核接受，就标记 dirty
             if (buffer->writeOffset() > oldOffset)
                 dirty = true;
@@ -157,25 +189,20 @@ void AsyncLogger::ThreadFunc()
                     break;
                 }
 
-                BufferPtr completed = std::move(pendingBuffers.front());
+                recycleBuffer(std::move(pendingBuffers.front()));
                 pendingBuffers.pop_front();
-                recycleBuffer(std::move(completed));
-
                 shutdownRetries = 0;
             }
             else if (result == LogFile::WriteResult::CircuitBroken)
             {
-                // 熔断：统计并丢弃
                 droppedBytes += buffer->length() - buffer->writeOffset();
-
-                BufferPtr dropped = std::move(pendingBuffers.front());
+                recycleBuffer(std::move(pendingBuffers.front()));
                 pendingBuffers.pop_front();
-                recycleBuffer(std::move(dropped));
             }
-            else  // Failed / DiskFull
+            else
             {
                 writeFailed = true;
-                break;  // 保留当前 buffer（带 offset），下一轮继续
+                break;
             }
         }
 
@@ -184,10 +211,7 @@ void AsyncLogger::ThreadFunc()
         if (dirty && (now - lastFlushTime >= kForceSyncInterval))
         {
             if (output.flush())
-            {
                 dirty = false;
-            }
-            // 无论成功失败都更新时间，避免频繁重试 fsync
             lastFlushTime = now;
         }
 
@@ -202,9 +226,11 @@ void AsyncLogger::ThreadFunc()
                     // 停止阶段重试耗尽，放弃剩余数据
                     while (!pendingBuffers.empty())
                     {
-                        auto& buf = pendingBuffers.front();
-                        droppedBytes += buf->length() - buf->writeOffset();
+                        BufferPtr dropped = std::move(pendingBuffers.front());
                         pendingBuffers.pop_front();
+
+                        droppedBytes += dropped->length() - dropped->writeOffset();
+                        recycleBuffer(std::move(dropped));
                     }
                     break;
                 }
@@ -219,7 +245,9 @@ void AsyncLogger::ThreadFunc()
     {
         output.flush();
     }
-
+    const size_t total = droppedBytes + droppedBytes_.load();
+    if (total > 0)
+        std::cerr << "AsyncLogger dropped bytes: " << total << '\n';
     // TODO: 将 droppedBytes 通过独立通道报告（监控/日志）
     // if (droppedBytes > 0) { ... }
 }
