@@ -2,7 +2,6 @@
 #include "HttpContext.h"
 #include "HttpResponse.h"
 #include "TcpConnection.h"
-#include <iostream>
 #include "StaticFileHandler.h"
 
 
@@ -61,9 +60,9 @@ void HttpHandler::onMessage(
 
             if(!request.keepAlive())
             {
-                std::cout 
-                    << "close after write"
-                    << std::endl;
+                // std::cout 
+                //     << "close after write"
+                //     << std::endl;
 
                 response.setCloseConnection(true);
 

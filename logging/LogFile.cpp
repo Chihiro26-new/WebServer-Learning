@@ -193,7 +193,7 @@ LogFile::WriteResult LogFile::append(
 
         if (n > 0)
         {
-            std::cout<< "write success: " << n << '\n';
+            //std::cout<< "write success: " << n << '\n';
             offset += static_cast<size_t>(n);
             writtenBytes_ += static_cast<size_t>(n);
         }

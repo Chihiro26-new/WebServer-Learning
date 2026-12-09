@@ -49,11 +49,11 @@ private:
     std::atomic<size_t>droppedBytes_={0};
     const int flushInterval_=3;
     LogFile logFile_;
-    Thread thread_;
     std::atomic<bool>running_;
     BufferPtr currentBuffer_;
     BufferPtr nextBuffer_;
     std::vector<BufferPtr> buffers_;
     MutexLock mutex_;
     Condition cond_;
+    Thread thread_;
 };

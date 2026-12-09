@@ -1,6 +1,4 @@
 #include "MimeType.h"
-
-
 const std::unordered_map<
     std::string,
     std::string

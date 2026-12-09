@@ -6,12 +6,12 @@
 AsyncLogger::AsyncLogger(const LogFile::LogFileOptions& options,const int flushInterval)
     :logFile_(options),
     flushInterval_(flushInterval),
-    thread_([this](){
-        ThreadFunc();},"LoggingThread"),
     running_(false),
     currentBuffer_(std::make_unique<Buffer>()),
     nextBuffer_(std::make_unique<Buffer>()),
-    cond_(mutex_)
+    cond_(mutex_),
+    thread_([this](){
+    ThreadFunc();},"LoggingThread")
 {
 
 } 
@@ -160,11 +160,6 @@ void AsyncLogger::ThreadFunc()
                 buffer->length(),
                 newOffset
             );
-            // std::cout << "LogFile result: "
-            //         << (static_cast<int>(result) == 0 ? "OK" : "ERROR")
-            //         << ", offset: " << newOffset
-            //         << ", length: " << buffer->length()
-            //         << '\n';
             if (newOffset < oldOffset || newOffset > buffer->length())
             {
                 droppedBytes += buffer->length()

@@ -14,8 +14,18 @@ public:
     ParseResult parseRequestLine(Buffer& buffer,HttpRequest&request);
     ParseResult parseHeader(Buffer& buffer,HttpRequest& request);
     ParseResult parseBody(Buffer& buffer,HttpRequest& request);
+    
 private:
-    bool getLine(Buffer& buffer,std::string& line);// 获取一行数据
+    static constexpr size_t kMaxLineSize = 8192;
+    /*grammar parse*/
+    bool isValidMethod(const std::string& method);
+    bool isValidVersion(const std::string& version);
+    bool isValidHeaderName(const std::string& name);
+    bool isValidHeaderValue(const std::string& value);
+    bool isValidRequestTarget(const std::string& target);
+
+    bool parseContentLength(HttpRequest& request);
+    ParseResult getLine(Buffer& buffer,std::string& line);// 获取一行数据
     bool splitRequestLine(const std::string& line,HttpRequest& request);// 解析请求行
     bool splitHeader(const std::string& line,HttpRequest& request);// 解析请求头
 };

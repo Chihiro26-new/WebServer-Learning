@@ -21,7 +21,7 @@ int main(int argc, char *argv[])
     int workerNum = 4;
     // 测试日志配置
     LogFile::LogFileOptions options;
-    options.rollSize = 1*1024 * 1024; // 4 MiB
+    options.rollSize = 4*1024 * 1024; // 4 MiB
     options.maxFiles = 5;
     options.directory = "./test_logs";
     options.basename = "WebServer_";
@@ -35,17 +35,17 @@ int main(int argc, char *argv[])
     );
     //logger.setLogFileFailCountForTest(1);
     
-    std::string msg(4*1024 * 1024, 'A'); 
-    for (int i = 0; i < 3; ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        logger.append(msg.data(), msg.size());
-    }
+    // std::string msg(4*1024 * 1024, 'A'); 
+    // for (int i = 0; i < 3; ++i)
+    // {
+    //     std::this_thread::sleep_for(std::chrono::seconds(2));
+    //     logger.append(msg.data(), msg.size());
+    // }
 
-    logger.append("\n", 1);
-    std::this_thread::sleep_for(
-        std::chrono::seconds(2)
-    );
+    // logger.append("\n", 1);
+    // std::this_thread::sleep_for(
+    //     std::chrono::seconds(2)
+    // );
     for (int i = 1; i < argc; ++i)
     {
         std::string arg = argv[i];
